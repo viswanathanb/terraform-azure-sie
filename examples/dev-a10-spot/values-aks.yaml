@@ -1,0 +1,187 @@
+# Azure AKS specific values
+fullnameOverride: sie
+
+# -- Sub-charts: batteries-included for AKS
+# KEDA + Prometheus + DCGM Exporter are required for autoscaling.
+# Loki + Alloy are enabled for cloud overlays; Event Exporter remains a separate toggle.
+keda:
+  install: true
+
+kube-prometheus-stack:
+  install: true
+  # AKS manages its own control plane — disable control-plane monitors
+  kubeApiServer:
+    enabled: false
+  kubeControllerManager:
+    enabled: false
+  kubeScheduler:
+    enabled: false
+  kubeProxy:
+    enabled: false
+  kubeEtcd:
+    enabled: false
+
+dcgm-exporter:
+  install: true
+  # AKS GPU nodes use taints, not a cloud-specific accelerator label
+  nodeSelector: {}
+  tolerations:
+    - key: nvidia.com/gpu
+      operator: Exists
+      effect: NoSchedule
+
+observability:
+  logs:
+    install: true
+
+kubernetes-event-exporter:
+  install: false
+
+# -- Autoscaling via KEDA (queries Prometheus for scaling decisions)
+# prometheusAddress is auto-derived when kube-prometheus-stack.install=true
+autoscaling:
+  enabled: true
+  cooldownPeriod: 900
+  scaleDownStabilization: 300
+
+# Enable Prometheus scraping (required for KEDA autoscaling)
+serviceMonitor:
+  enabled: true
+  labels:
+    app.kubernetes.io/part-of: sie
+
+# Enable alerting rules (PrometheusRule CRD)
+alertRules:
+  enabled: true
+
+# Enable Grafana dashboards
+dashboards:
+  enabled: true
+  labels:
+    grafana_dashboard: "1"
+  folder: SIE
+
+# Health gates block helm install/upgrade until stack is ready
+healthGates:
+  enabled: true
+
+# AKS machine profiles (extends base machineProfiles)
+machineProfiles:
+  # A10 GPU — Azure's closest to GCP L4 (24GB VRAM)
+  a10:
+    gpuType: nvidia-a10
+    machineType: Standard_NV36ads_A10_v5
+    spot: true
+  # T4 GPU — budget option (16GB VRAM)
+  t4:
+    gpuType: nvidia-t4
+    machineType: Standard_NC4as_T4_v3
+    spot: true
+  # A100 40GB
+  a100-40gb:
+    gpuType: nvidia-tesla-a100
+    machineType: Standard_NC24ads_A100_v4
+    spot: false
+  # CPU (no GPU, for testing)
+  cpu:
+    gpuType: ""
+    machineType: ""
+    spot: false
+
+# Ingress via nginx-ingress
+ingress:
+  enabled: true
+  className: nginx
+
+gateway:
+  replicas: 2
+  image:
+    pullPolicy: IfNotPresent
+  resources:
+    requests:
+      cpu: "500m"
+      memory: "512Mi"
+    limits:
+      cpu: "2"
+      memory: "2Gi"
+
+# sie-config control plane (singleton by design)
+config:
+  enabled: true
+  image:
+    pullPolicy: IfNotPresent
+  resources:
+    requests:
+      cpu: "100m"
+      memory: "256Mi"
+    limits:
+      cpu: "1"
+      memory: "1Gi"
+
+workers:
+  pools:
+    # AKS A10 pool (spot) — 24GB VRAM, closest to GCP L4
+    a10:
+      enabled: true
+      minReplicas: 0
+      maxReplicas: 10
+      machineProfile: a10
+      gpuType: nvidia-a10
+      bundle: default
+      nodeSelector:
+        sie.superlinked.com/gpu-type: a10
+      gpu:
+        count: 1
+        product: NVIDIA-A10
+      resources:
+        requests:
+          cpu: "4"
+          memory: "16Gi"
+        limits:
+          cpu: "8"
+          memory: "32Gi"
+      tolerations:
+        - key: nvidia.com/gpu
+          operator: Exists
+          effect: NoSchedule
+
+    # CPU pool — runs on system nodes, no GPU needed. Use for testing.
+    cpu:
+      enabled: true
+      minReplicas: 1
+      maxReplicas: 3
+      machineProfile: cpu
+      gpuType: cpu
+      bundle: default
+      platform: cpu
+      nodeSelector: {}
+      gpu:
+        count: 0
+        product: ""
+      resources:
+        requests:
+          cpu: "2"
+          memory: "6Gi"
+        limits:
+          cpu: "4"
+          memory: "12Gi"
+      tolerations: []
+
+# ServiceAccount — Helm manages creation; Workload Identity annotation injected at deploy time.
+# NAMING CONTRACT: name must match Terraform's federated identity credential subject
+#   in terraform-azure-sie/iam.tf (currently "sie:sie-server").
+# To inject the Azure Workload Identity client ID at deploy time:
+#   --set serviceAccount.annotations."azure\.workload\.identity/client-id"=<CLIENT_ID>
+# Or use terraform output:
+#   --set serviceAccount.annotations."azure\.workload\.identity/client-id"="$(terraform output -raw sie_workload_identity_client_id)"
+serviceAccount:
+  create: true
+  name: "sie-server"
+  annotations: {}
+  # azure.workload.identity/client-id: <CLIENT_ID>  # inject via --set at deploy time
+  labels:
+    azure.workload.identity/use: "true"
+
+logging:
+  level: INFO
+  json: true
